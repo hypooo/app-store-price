@@ -31,6 +31,15 @@ public class ExchangeRateUtil {
 
     private static final int REQUEST_TIMEOUT_MS = 8_000;
 
+    private static final String PRIMARY_RATE_URL = "https://open.er-api.com/v6/latest/{}";
+
+    /**
+     * 主汇率源失败时的备用源，响应格式与 open.er-api.com 相同；只覆盖欧洲央行约 30 个币种，因此缓存时间较短。
+     */
+    private static final String FALLBACK_RATE_URL = "https://allratestoday.com/api/compat/exchangerate-api/v6/latest/{}";
+
+    private static final long FALLBACK_CACHE_MS = Duration.ofHours(1L).toMillis();
+
     private static final TimedCache<String, Map<String, BigDecimal>> RATE_CACHE = createRateCache();
 
     private static TimedCache<String, Map<String, BigDecimal>> createRateCache() {
@@ -63,23 +72,35 @@ public class ExchangeRateUtil {
             if (Objects.nonNull(cached)) {
                 return cached;
             }
-            try {
-                String body = HttpUtil.get(StrUtil.format("https://open.er-api.com/v6/latest/{}", currencyCode), REQUEST_TIMEOUT_MS);
-                JSONObject result = JSON.parseObject(body);
-                JSONObject rates = result == null ? null : result.getJSONObject("rates");
-                if (Objects.isNull(rates) || rates.isEmpty()) {
-                    throw new BizException("汇率数据获取失败，请稍后重试");
-                }
-                Map<String, BigDecimal> resultMap = new HashMap<>();
-                rates.forEach((key, value) -> resultMap.put(key, new BigDecimal(Convert.toStr(value))));
+            Map<String, BigDecimal> resultMap = fetchRates(PRIMARY_RATE_URL, currencyCode);
+            if (Objects.nonNull(resultMap)) {
                 RATE_CACHE.put(currencyCode, resultMap);
                 return resultMap;
-            } catch (BizException e) {
-                throw e;
-            } catch (RuntimeException e) {
-                log.warn("get exchange rate failed, currencyCode={}, reason={}", currencyCode, e.toString());
-                throw new BizException("汇率数据获取失败，请稍后重试");
             }
+            resultMap = fetchRates(FALLBACK_RATE_URL, currencyCode);
+            if (Objects.nonNull(resultMap)) {
+                RATE_CACHE.put(currencyCode, resultMap, FALLBACK_CACHE_MS);
+                return resultMap;
+            }
+            throw new BizException("汇率数据获取失败，请稍后重试");
+        }
+    }
+
+    private Map<String, BigDecimal> fetchRates(String urlTemplate, String currencyCode) {
+        try {
+            String body = HttpUtil.get(StrUtil.format(urlTemplate, currencyCode), REQUEST_TIMEOUT_MS);
+            JSONObject result = JSON.parseObject(body);
+            JSONObject rates = result == null ? null : result.getJSONObject("rates");
+            if (Objects.isNull(rates) || rates.isEmpty()) {
+                log.warn("get exchange rate failed, url={}, reason=empty rates", urlTemplate);
+                return null;
+            }
+            Map<String, BigDecimal> resultMap = new HashMap<>();
+            rates.forEach((key, value) -> resultMap.put(key, new BigDecimal(Convert.toStr(value))));
+            return resultMap;
+        } catch (RuntimeException e) {
+            log.warn("get exchange rate failed, url={}, currencyCode={}, reason={}", urlTemplate, currencyCode, e.toString());
+            return null;
         }
     }
 
