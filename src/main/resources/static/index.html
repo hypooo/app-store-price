@@ -1059,7 +1059,7 @@
                         const response = await axios.post('/app/getAppList', {
                             appName: searchName,
                             areaCode: this.searchAreaCode
-                        });
+                        }, { timeout: 50000 });
                         if (requestSequence !== this.searchRequestSequence) return;
 
                         if (response.data.code === 0) {
@@ -1069,7 +1069,7 @@
                         }
                     } catch (err) {
                         if (requestSequence !== this.searchRequestSequence) return;
-                        this.errorAppList = '网络请求失败，请稍后重试';
+                        this.errorAppList = err.code === 'ECONNABORTED' ? '搜索超时，请稍后重试' : '网络请求失败，请稍后重试';
                     } finally {
                         if (requestSequence === this.searchRequestSequence) {
                             this.loadingAppList = false;
@@ -1120,7 +1120,7 @@
                         const infoRes = await axios.post('/app/getAppInfo', {
                             appId: cleanAppId,
                             source: this.detailSource
-                        }, { headers });
+                        }, { headers, timeout: 50000 });
                         if (requestSequence !== this.detailRequestSequence) return;
 
                         if (infoRes.data.code === 0) {
@@ -1137,7 +1137,7 @@
                         }
                     } catch (err) {
                         if (requestSequence !== this.detailRequestSequence) return;
-                        this.error = '获取详情失败，请检查网络';
+                        this.error = err.code === 'ECONNABORTED' ? '获取详情超时，请稍后重试' : '获取详情失败，请检查网络';
                     } finally {
                         if (requestSequence === this.detailRequestSequence) {
                             this.loading = false;
@@ -1150,7 +1150,7 @@
                     this.loadingComparison = true;
                     this.errorComparison = '';
                     try {
-                        const response = await axios.post('/app/getAppInfoComparison', { appId });
+                        const response = await axios.post('/app/getAppInfoComparison', { appId }, { timeout: 50000 });
                         if (requestSequence !== this.detailRequestSequence) return;
                         if (response.data.code === 0) {
                             this.comparisonResults = response.data.data || [];
@@ -1163,7 +1163,7 @@
                         }
                     } catch (err) {
                         if (requestSequence !== this.detailRequestSequence) return;
-                        this.errorComparison = '全球比价加载失败，请稍后重试';
+                        this.errorComparison = err.code === 'ECONNABORTED' ? '全球比价超时，请稍后重试' : '全球比价加载失败，请稍后重试';
                     } finally {
                         if (requestSequence === this.detailRequestSequence) {
                             this.loadingComparison = false;

@@ -1,6 +1,7 @@
 package com.hypo.appstoreprice.pojo.request;
 
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import lombok.Data;
 
@@ -17,6 +18,7 @@ public class GetAppListReqDTO {
      * area code
      */
     @NotBlank(message = "areaCode can not be blank")
+    @Pattern(regexp = "(?i)us|cn|tw|hk|jp|kr|ph|tr|ng|in|pk|br|eg|au", message = "areaCode must be a supported area code")
     private String areaCode;
 
     /**

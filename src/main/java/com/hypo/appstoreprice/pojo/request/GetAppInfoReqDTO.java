@@ -17,6 +17,7 @@ public class GetAppInfoReqDTO {
      * app id
      */
     @NotBlank(message = "appId can not be blank")
+    @Pattern(regexp = "^\\d{1,20}$", message = "appId must be digits")
     private String appId;
 
     /**
