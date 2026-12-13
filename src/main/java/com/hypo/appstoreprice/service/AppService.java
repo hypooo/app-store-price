@@ -1,6 +1,5 @@
 package com.hypo.appstoreprice.service;
 
-import cn.hutool.cache.impl.TimedCache;
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.ReUtil;
 import cn.hutool.core.util.StrUtil;
@@ -9,6 +8,7 @@ import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
 import com.hypo.appstoreprice.common.BizException;
 import com.hypo.appstoreprice.common.ExchangeRateUtil;
+import com.hypo.appstoreprice.common.StaleWhileRevalidateCache;
 import com.hypo.appstoreprice.pojo.bean.Money;
 import com.hypo.appstoreprice.pojo.enums.AreaEnum;
 import com.hypo.appstoreprice.pojo.request.GetAppListReqDTO;
@@ -44,17 +44,40 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class AppService {
 
-    private static final long CACHE_TTL_MS = Duration.ofDays(1L).toMillis();
+    /**
+     * 缓存软过期时长（1 天）：超过后先返回旧值，并在后台异步刷新
+     */
+    private static final Duration CACHE_FRESH_TTL = Duration.ofDays(1L);
 
     /**
-     * 空搜索结果的短缓存时长（5 分钟），避免偶发空结果被锁死一天
+     * 缓存硬过期时长（7 天）：超过后视为失效并清理，避免长期保留僵尸数据
      */
-    private static final long EMPTY_SEARCH_TTL_MS = Duration.ofMinutes(5L).toMillis();
+    private static final Duration CACHE_HARD_TTL = Duration.ofDays(7L);
+
+    /**
+     * 空搜索结果的硬缓存时长（5 分钟），避免偶发空结果被长期锁定
+     */
+    private static final Duration EMPTY_SEARCH_TTL = Duration.ofMinutes(5L);
+
+    /**
+     * 后台异步刷新失败后的冷却时长（5 分钟），保留旧值且避免短时间内重复冲击上游
+     */
+    private static final Duration REFRESH_FAILURE_COOLDOWN = Duration.ofMinutes(5L);
 
     /**
      * 缓存过期清理周期（30 分钟）
      */
-    private static final long CACHE_PRUNE_INTERVAL_MS = Duration.ofMinutes(30L).toMillis();
+    private static final Duration CACHE_PRUNE_INTERVAL = Duration.ofMinutes(30L);
+
+    /**
+     * 搜索缓存最大条目数（按 area:platform:term 计数）
+     */
+    private static final int SEARCH_CACHE_MAX_ENTRIES = 4_000;
+
+    /**
+     * 详情地区缓存最大条目数（按 appId:area 计数）
+     */
+    private static final int REGION_CACHE_MAX_ENTRIES = 14_000;
 
     /**
      * 单次搜索 / 详情的总时间预算（45 秒，小于常见 60 秒反向代理超时）
@@ -82,14 +105,23 @@ public class AppService {
     private static final int DETAIL_CONCURRENCY = 3;
 
     /**
-     * 按归一化 (areaCode:platform:appName) 细粒度缓存搜索结果
+     * 后台异步刷新调度线程数与队列容量
      */
-    private final TimedCache<String, List<GetAppListResDTO>> searchPlatformCache = createTimedCache();
+    private static final int REFRESH_CONCURRENCY = 2;
+
+    private static final int REFRESH_QUEUE_CAPACITY = 64;
 
     /**
-     * 按 (appId:areaCode) 细粒度缓存各地区详情；Optional.empty() 表示该地区 404 未上架
+     * 按归一化 (areaCode:platform:appName) 细粒度缓存搜索结果（支持 SWR）
      */
-    private final TimedCache<String, Optional<GetAppInfoResDTO>> appRegionCache = createTimedCache();
+    private final StaleWhileRevalidateCache<String, List<GetAppListResDTO>> searchPlatformCache =
+        createSwrCache(SEARCH_CACHE_MAX_ENTRIES, "appstore-search-cache-prune");
+
+    /**
+     * 按 (appId:areaCode) 细粒度缓存各地区详情（支持 SWR）；Optional.empty() 表示该地区 404 未上架
+     */
+    private final StaleWhileRevalidateCache<String, Optional<GetAppInfoResDTO>> appRegionCache =
+        createSwrCache(REGION_CACHE_MAX_ENTRIES, "appstore-region-cache-prune");
 
     /**
      * Single-Flight 在途请求表（用完即删，避免锁池泄漏并让同 key 并发共享同一结果）
@@ -98,13 +130,23 @@ public class AppService {
 
     private final ConcurrentHashMap<String, CompletableFuture<List<GetAppInfoResDTO>>> inFlightDetails = new ConcurrentHashMap<>();
 
+    /**
+     * 后台异步刷新去重表，防止同一 key 软过期时被并发请求重复触发后台刷新
+     */
+    private final Set<String> refreshingSearches = ConcurrentHashMap.newKeySet();
+
+    private final Set<String> refreshingDetails = ConcurrentHashMap.newKeySet();
+
     private final AppStoreHttpClient appStoreHttpClient;
 
     private final ExecutorService detailExecutor = createDetailExecutor();
 
-    private static <V> TimedCache<String, V> createTimedCache() {
-        TimedCache<String, V> cache = new TimedCache<>(CACHE_TTL_MS, new ConcurrentHashMap<>());
-        cache.schedulePrune(CACHE_PRUNE_INTERVAL_MS);
+    private final ExecutorService refreshExecutor = createRefreshExecutor();
+
+    private static <V> StaleWhileRevalidateCache<String, V> createSwrCache(int maxEntries, String pruneThreadName) {
+        StaleWhileRevalidateCache<String, V> cache =
+            new StaleWhileRevalidateCache<>(CACHE_FRESH_TTL, CACHE_HARD_TTL, maxEntries);
+        cache.schedulePrune(CACHE_PRUNE_INTERVAL, pruneThreadName);
         return cache;
     }
 
@@ -117,10 +159,27 @@ public class AppService {
         });
     }
 
+    private static ExecutorService createRefreshExecutor() {
+        AtomicInteger counter = new AtomicInteger(1);
+        return new ThreadPoolExecutor(
+            REFRESH_CONCURRENCY,
+            REFRESH_CONCURRENCY,
+            0L,
+            TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(REFRESH_QUEUE_CAPACITY),
+            runnable -> {
+                Thread thread = new Thread(runnable, "appstore-cache-refresh-" + counter.getAndIncrement());
+                thread.setDaemon(true);
+                return thread;
+            }
+        );
+    }
+
     @PreDestroy
     public void shutdown() {
         searchPlatformCache.cancelPruneSchedule();
         appRegionCache.cancelPruneSchedule();
+        refreshExecutor.shutdownNow();
         detailExecutor.shutdown();
     }
 
@@ -148,19 +207,25 @@ public class AppService {
         String areaCode = StrUtil.trim(reqDTO.getAreaCode()).toLowerCase(Locale.ROOT);
         String appName = StrUtil.trim(reqDTO.getAppName());
 
-        List<GetAppListResDTO> allCached = tryGetAllCachedSearch(areaCode, appName);
-        if (allCached != null) {
-            return allCached;
+        CachedSearchSnapshot cached = inspectCachedSearch(areaCode, appName);
+        if (cached != null) {
+            if (cached.needsRefresh()) {
+                triggerSearchRefreshAsync(areaCode, appName);
+            }
+            return cached.results();
         }
 
-        String flightKey = areaCode + ":" + appName.toLowerCase(Locale.ROOT);
+        String flightKey = searchFlightKey(areaCode, appName);
         return executeSingleFlight(inFlightSearches, flightKey, () -> doGetAppList(areaCode, appName));
     }
 
     private List<GetAppListResDTO> doGetAppList(String areaCode, String appName) {
-        List<GetAppListResDTO> allCached = tryGetAllCachedSearch(areaCode, appName);
-        if (allCached != null) {
-            return allCached;
+        CachedSearchSnapshot cached = inspectCachedSearch(areaCode, appName);
+        if (cached != null) {
+            if (cached.needsRefresh()) {
+                triggerSearchRefreshAsync(areaCode, appName);
+            }
+            return cached.results();
         }
 
         long startNanos = System.nanoTime();
@@ -168,12 +233,17 @@ public class AppService {
         String encodedTerm = URLEncoder.encode(appName, StandardCharsets.UTF_8).replace("+", "%20");
         List<GetAppListResDTO> resultList = new ArrayList<>();
         int totalAttempts = 0;
+        boolean needsAsyncRefresh = false;
 
         for (String platform : SEARCH_PLATFORMS) {
             String platformKey = searchCacheKey(areaCode, platform, appName);
-            List<GetAppListResDTO> cachedPlatform = searchPlatformCache.get(platformKey, false);
-            if (cachedPlatform != null) {
-                resultList.addAll(cachedPlatform);
+            StaleWhileRevalidateCache.LookupResult<List<GetAppListResDTO>> cachedPlatform =
+                searchPlatformCache.get(platformKey);
+            if (cachedPlatform.isHit()) {
+                resultList.addAll(cachedPlatform.value());
+                if (cachedPlatform.refreshEligible()) {
+                    needsAsyncRefresh = true;
+                }
                 continue;
             }
 
@@ -197,9 +267,12 @@ public class AppService {
             }
 
             List<GetAppListResDTO> platformResults = fetched.value();
-            long ttlMs = platformResults.isEmpty() ? EMPTY_SEARCH_TTL_MS : CACHE_TTL_MS;
-            searchPlatformCache.put(platformKey, platformResults, ttlMs);
+            putSearchPlatformCache(platformKey, platformResults);
             resultList.addAll(platformResults);
+        }
+
+        if (needsAsyncRefresh) {
+            triggerSearchRefreshAsync(areaCode, appName);
         }
 
         List<GetAppListResDTO> merged = mergeAndSortSearchResults(resultList, appName);
@@ -216,17 +289,23 @@ public class AppService {
      */
     public List<GetAppInfoResDTO> getAppInfo(String appId) {
         String cleanAppId = StrUtil.trim(appId);
-        List<GetAppInfoResDTO> allCached = tryGetAllCachedAppInfo(cleanAppId);
-        if (allCached != null) {
-            return allCached;
+        CachedAppInfoSnapshot cached = inspectCachedAppInfo(cleanAppId);
+        if (cached != null) {
+            if (cached.needsRefresh()) {
+                triggerDetailRefreshAsync(cleanAppId);
+            }
+            return cached.results();
         }
         return executeSingleFlight(inFlightDetails, cleanAppId, () -> doGetAppInfo(cleanAppId));
     }
 
     private List<GetAppInfoResDTO> doGetAppInfo(String appId) {
-        List<GetAppInfoResDTO> allCached = tryGetAllCachedAppInfo(appId);
-        if (allCached != null) {
-            return allCached;
+        CachedAppInfoSnapshot cached = inspectCachedAppInfo(appId);
+        if (cached != null) {
+            if (cached.needsRefresh()) {
+                triggerDetailRefreshAsync(appId);
+            }
+            return cached.results();
         }
 
         // 先预热汇率，避免在 3 线程详情池内阻塞或将汇率失败误报为页面解析错误
@@ -234,9 +313,17 @@ public class AppService {
 
         long startNanos = System.nanoTime();
         long deadlineNanos = startNanos + Duration.ofMillis(TOTAL_BUDGET_MS).toNanos();
-        List<AreaEnum> missingAreas = Arrays.stream(AreaEnum.values())
-            .filter(area -> appRegionCache.get(regionCacheKey(appId, area), false) == null)
-            .toList();
+        List<AreaEnum> missingAreas = new ArrayList<>();
+        boolean hasStaleRegions = false;
+        for (AreaEnum area : AreaEnum.values()) {
+            StaleWhileRevalidateCache.LookupResult<Optional<GetAppInfoResDTO>> lookup =
+                appRegionCache.get(regionCacheKey(appId, area));
+            if (!lookup.isHit()) {
+                missingAreas.add(area);
+            } else if (lookup.refreshEligible()) {
+                hasStaleRegions = true;
+            }
+        }
 
         int retryRounds = 0;
         BatchFetchOutcome outcome = fetchAreasBatch(appId, missingAreas, deadlineNanos);
@@ -276,11 +363,15 @@ public class AppService {
         List<GetAppInfoResDTO> resultList = new ArrayList<>();
         List<String> failedAreas = new ArrayList<>();
         for (AreaEnum area : AreaEnum.values()) {
-            Optional<GetAppInfoResDTO> cached = appRegionCache.get(regionCacheKey(appId, area), false);
-            if (cached == null) {
+            StaleWhileRevalidateCache.LookupResult<Optional<GetAppInfoResDTO>> lookup =
+                appRegionCache.get(regionCacheKey(appId, area));
+            if (!lookup.isHit()) {
                 failedAreas.add(area.getCode());
             } else {
-                cached.ifPresent(resultList::add);
+                lookup.value().ifPresent(resultList::add);
+                if (lookup.refreshEligible()) {
+                    hasStaleRegions = true;
+                }
             }
         }
 
@@ -293,10 +384,213 @@ public class AppService {
             throw buildFailureException("查询应用详情失败", failure);
         }
 
+        if (hasStaleRegions) {
+            triggerDetailRefreshAsync(appId);
+        }
+
         List<GetAppInfoResDTO> sorted = sortAppInfoList(resultList);
         log.info("detail summary: appId={}, outcome=OK, elapsedMs={}, fetchedRegions={}, retryRounds={}, resultCount={}",
             appId, elapsedMillis(startNanos), missingAreas.size(), retryRounds, sorted.size());
         return sorted;
+    }
+
+    private void triggerSearchRefreshAsync(String areaCode, String appName) {
+        String flightKey = searchFlightKey(areaCode, appName);
+        if (inFlightSearches.containsKey(flightKey) || !refreshingSearches.add(flightKey)) {
+            return;
+        }
+        try {
+            refreshExecutor.execute(() -> {
+                try {
+                    refreshSearchInBackground(areaCode, appName);
+                } finally {
+                    refreshingSearches.remove(flightKey);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            refreshingSearches.remove(flightKey);
+            log.warn("skip async search refresh due to full queue: area={}, term={}", areaCode, appName);
+        }
+    }
+
+    private void refreshSearchInBackground(String areaCode, String appName) {
+        List<String> targetPlatforms = new ArrayList<>();
+        for (String platform : SEARCH_PLATFORMS) {
+            String platformKey = searchCacheKey(areaCode, platform, appName);
+            StaleWhileRevalidateCache.LookupResult<List<GetAppListResDTO>> lookup =
+                searchPlatformCache.get(platformKey);
+            if (!lookup.isHit() || lookup.refreshEligible()) {
+                targetPlatforms.add(platform);
+            }
+        }
+        if (targetPlatforms.isEmpty()) {
+            return;
+        }
+
+        long startNanos = System.nanoTime();
+        long deadlineNanos = startNanos + Duration.ofMillis(TOTAL_BUDGET_MS).toNanos();
+        String encodedTerm = URLEncoder.encode(appName, StandardCharsets.UTF_8).replace("+", "%20");
+        int totalAttempts = 0;
+        int refreshedPlatforms = 0;
+
+        for (int i = 0; i < targetPlatforms.size(); i++) {
+            String platform = targetPlatforms.get(i);
+            String platformKey = searchCacheKey(areaCode, platform, appName);
+            try {
+                String searchUrl = StrUtil.format("https://apps.apple.com/{}/{}/search?term={}", areaCode, platform, encodedTerm);
+                AppStoreHttpClient.ParsedFetchResult<List<GetAppListResDTO>> fetched =
+                    appStoreHttpClient.fetchAndParseWithRetry(
+                        AppStoreHttpClient.Endpoint.SEARCH,
+                        searchUrl,
+                        false,
+                        SEARCH_RETRY_MS,
+                        deadlineNanos,
+                        body -> parseSearchResults(body, platform, areaCode, appName)
+                    );
+                totalAttempts += fetched.attempts();
+                if (fetched.status() != AppStoreHttpClient.FetchStatus.OK) {
+                    markRemainingSearchPlatformsFailed(areaCode, appName, targetPlatforms, i);
+                    log.warn("search refresh summary: area={}, term={}, outcome=FAILED({}), failedPlatform={}, refreshedPlatforms={}, elapsedMs={}, totalAttempts={}",
+                        areaCode, appName, fetched.status(), platform, refreshedPlatforms, elapsedMillis(startNanos), totalAttempts);
+                    return;
+                }
+                putSearchPlatformCache(platformKey, fetched.value());
+                refreshedPlatforms++;
+            } catch (Throwable t) {
+                markRemainingSearchPlatformsFailed(areaCode, appName, targetPlatforms, i);
+                log.warn("search refresh summary: area={}, term={}, outcome=ERROR, failedPlatform={}, refreshedPlatforms={}, elapsedMs={}, reason={}",
+                    areaCode, appName, platform, refreshedPlatforms, elapsedMillis(startNanos), t.toString());
+                return;
+            }
+        }
+
+        log.info("search refresh summary: area={}, term={}, outcome=OK, elapsedMs={}, refreshedPlatforms={}, totalAttempts={}",
+            areaCode, appName, elapsedMillis(startNanos), refreshedPlatforms, totalAttempts);
+    }
+
+    private void markRemainingSearchPlatformsFailed(
+        String areaCode,
+        String appName,
+        List<String> targetPlatforms,
+        int fromIndex
+    ) {
+        for (int j = fromIndex; j < targetPlatforms.size(); j++) {
+            searchPlatformCache.markRefreshFailed(
+                searchCacheKey(areaCode, targetPlatforms.get(j), appName),
+                REFRESH_FAILURE_COOLDOWN
+            );
+        }
+    }
+
+    private void triggerDetailRefreshAsync(String appId) {
+        if (inFlightDetails.containsKey(appId) || !refreshingDetails.add(appId)) {
+            return;
+        }
+        try {
+            refreshExecutor.execute(() -> {
+                try {
+                    refreshAppInfoInBackground(appId);
+                } finally {
+                    refreshingDetails.remove(appId);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            refreshingDetails.remove(appId);
+            log.warn("skip async detail refresh due to full queue: appId={}", appId);
+        }
+    }
+
+    private void refreshAppInfoInBackground(String appId) {
+        List<AreaEnum> targetAreas = new ArrayList<>();
+        for (AreaEnum area : AreaEnum.values()) {
+            StaleWhileRevalidateCache.LookupResult<Optional<GetAppInfoResDTO>> lookup =
+                appRegionCache.get(regionCacheKey(appId, area));
+            if (!lookup.isHit() || lookup.refreshEligible()) {
+                targetAreas.add(area);
+            }
+        }
+        if (targetAreas.isEmpty()) {
+            return;
+        }
+
+        long startNanos = System.nanoTime();
+        long deadlineNanos = startNanos + Duration.ofMillis(TOTAL_BUDGET_MS).toNanos();
+        Set<AreaEnum> succeededAreas = EnumSet.noneOf(AreaEnum.class);
+        int retryRounds = 0;
+
+        try {
+            // 后台任务不阻塞用户，若汇率同步软过期则先尝试刷新一次（失败沿用旧汇率）
+            ExchangeRateUtil.refreshCnyRatesIfStaleSync();
+
+            BatchFetchOutcome outcome = fetchAreasBatch(appId, targetAreas, deadlineNanos);
+            succeededAreas.addAll(outcome.succeededAreas());
+            List<AreaEnum> retryAreas = outcome.retryableAreas();
+            FailureInfo lastFailure = outcome.nonRetryableFailure() != null
+                ? outcome.nonRetryableFailure()
+                : outcome.lastFailure();
+
+            if (outcome.nonRetryableFailure() == null) {
+                for (int round = 0; round < DETAIL_RETRY_ROUND_DELAYS_MS.length && !retryAreas.isEmpty(); round++) {
+                    long delayMs = appStoreHttpClient.applyJitter(DETAIL_RETRY_ROUND_DELAYS_MS[round]);
+                    if (appStoreHttpClient.remainingMillis(deadlineNanos) - delayMs < 1_000L) {
+                        lastFailure = new FailureInfo(AppStoreHttpClient.FetchStatus.TIMEOUT, -1, "后台刷新超时");
+                        break;
+                    }
+                    retryRounds++;
+                    if (!appStoreHttpClient.sleepQuietly(delayMs)) {
+                        lastFailure = new FailureInfo(AppStoreHttpClient.FetchStatus.IO_ERROR, -1, "后台刷新被中断");
+                        break;
+                    }
+                    BatchFetchOutcome retryOutcome = fetchAreasBatch(appId, retryAreas, deadlineNanos);
+                    succeededAreas.addAll(retryOutcome.succeededAreas());
+                    retryAreas = retryOutcome.retryableAreas();
+                    if (retryOutcome.lastFailure() != null) {
+                        lastFailure = retryOutcome.lastFailure();
+                    }
+                    if (retryOutcome.nonRetryableFailure() != null) {
+                        lastFailure = retryOutcome.nonRetryableFailure();
+                        break;
+                    }
+                }
+            }
+
+            List<String> failedAreaCodes = markUnrefreshedAreasFailed(appId, targetAreas, succeededAreas);
+            if (failedAreaCodes.isEmpty()) {
+                log.info("detail refresh summary: appId={}, outcome=OK, elapsedMs={}, targetRegions={}, refreshedRegions={}, retryRounds={}",
+                    appId, elapsedMillis(startNanos), targetAreas.size(), succeededAreas.size(), retryRounds);
+            } else {
+                String statusText = lastFailure != null ? lastFailure.status().name() : "INCOMPLETE";
+                log.warn("detail refresh summary: appId={}, outcome=PARTIAL({}), elapsedMs={}, targetRegions={}, refreshedRegions={}, failedRegions={}, retryRounds={}",
+                    appId, statusText, elapsedMillis(startNanos), targetAreas.size(), succeededAreas.size(), failedAreaCodes, retryRounds);
+            }
+        } catch (Throwable t) {
+            List<String> failedAreaCodes = markUnrefreshedAreasFailed(appId, targetAreas, succeededAreas);
+            log.warn("detail refresh summary: appId={}, outcome=ERROR, elapsedMs={}, targetRegions={}, refreshedRegions={}, failedRegions={}, reason={}",
+                appId, elapsedMillis(startNanos), targetAreas.size(), succeededAreas.size(), failedAreaCodes, t.toString());
+        }
+    }
+
+    private List<String> markUnrefreshedAreasFailed(
+        String appId,
+        List<AreaEnum> targetAreas,
+        Set<AreaEnum> succeededAreas
+    ) {
+        List<String> failedAreaCodes = new ArrayList<>();
+        for (AreaEnum area : targetAreas) {
+            if (!succeededAreas.contains(area)) {
+                appRegionCache.markRefreshFailed(regionCacheKey(appId, area), REFRESH_FAILURE_COOLDOWN);
+                failedAreaCodes.add(area.getCode());
+            }
+        }
+        return failedAreaCodes;
+    }
+
+    private void putSearchPlatformCache(String platformKey, List<GetAppListResDTO> platformResults) {
+        if (platformResults.isEmpty()) {
+            searchPlatformCache.put(platformKey, platformResults, EMPTY_SEARCH_TTL, EMPTY_SEARCH_TTL);
+        } else {
+            searchPlatformCache.put(platformKey, platformResults);
+        }
     }
 
     /**
@@ -401,6 +695,12 @@ public class AppService {
         }
     }
 
+    private record CachedSearchSnapshot(List<GetAppListResDTO> results, boolean needsRefresh) {
+    }
+
+    private record CachedAppInfoSnapshot(List<GetAppInfoResDTO> results, boolean needsRefresh) {
+    }
+
     private record FailureInfo(AppStoreHttpClient.FetchStatus status, int httpStatus, String detail) {
     }
 
@@ -408,6 +708,7 @@ public class AppService {
     }
 
     private record BatchFetchOutcome(
+        List<AreaEnum> succeededAreas,
         List<AreaEnum> retryableAreas,
         FailureInfo lastFailure,
         FailureInfo nonRetryableFailure
@@ -419,6 +720,7 @@ public class AppService {
             .map(area -> CompletableFuture.supplyAsync(() -> fetchSingleArea(appId, area, deadlineNanos), detailExecutor))
             .toList();
 
+        List<AreaEnum> succeededAreas = new ArrayList<>();
         List<AreaEnum> retryableAreas = new ArrayList<>();
         FailureInfo lastFailure = null;
         FailureInfo nonRetryableFailure = null;
@@ -428,9 +730,11 @@ public class AppService {
             long remainingMs = Math.max(1L, appStoreHttpClient.remainingMillis(deadlineNanos));
             try {
                 AreaFetchAttempt attempt = future.get(remainingMs, TimeUnit.MILLISECONDS);
-                if (attempt.retryable()) {
+                if (attempt.failure() == null) {
+                    succeededAreas.add(attempt.area());
+                } else if (attempt.retryable()) {
                     retryableAreas.add(attempt.area());
-                } else if (attempt.failure() != null && nonRetryableFailure == null) {
+                } else if (nonRetryableFailure == null) {
                     nonRetryableFailure = attempt.failure();
                 }
                 if (attempt.failure() != null) {
@@ -441,14 +745,14 @@ public class AppService {
                     futures.get(j).cancel(true);
                 }
                 FailureInfo timeout = new FailureInfo(AppStoreHttpClient.FetchStatus.TIMEOUT, -1, "查询超时");
-                return new BatchFetchOutcome(List.of(), timeout, timeout);
+                return new BatchFetchOutcome(succeededAreas, List.of(), timeout, timeout);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 for (int j = i; j < futures.size(); j++) {
                     futures.get(j).cancel(true);
                 }
                 FailureInfo interrupted = new FailureInfo(AppStoreHttpClient.FetchStatus.IO_ERROR, -1, "请求被中断");
-                return new BatchFetchOutcome(List.of(), interrupted, interrupted);
+                return new BatchFetchOutcome(succeededAreas, List.of(), interrupted, interrupted);
             } catch (ExecutionException e) {
                 if (e.getCause() instanceof BizException biz) {
                     throw biz;
@@ -458,7 +762,7 @@ public class AppService {
                 retryableAreas.add(areas.get(i));
             }
         }
-        return new BatchFetchOutcome(retryableAreas, lastFailure, nonRetryableFailure);
+        return new BatchFetchOutcome(succeededAreas, retryableAreas, lastFailure, nonRetryableFailure);
     }
 
     private AreaFetchAttempt fetchSingleArea(String appId, AreaEnum areaEnum, long deadlineNanos) {
@@ -491,28 +795,38 @@ public class AppService {
         return new AreaFetchAttempt(areaEnum, failure, fetched.isRetryable());
     }
 
-    private List<GetAppListResDTO> tryGetAllCachedSearch(String areaCode, String appName) {
+    private CachedSearchSnapshot inspectCachedSearch(String areaCode, String appName) {
         List<GetAppListResDTO> resultList = new ArrayList<>();
+        boolean needsRefresh = false;
         for (String platform : SEARCH_PLATFORMS) {
-            List<GetAppListResDTO> cached = searchPlatformCache.get(searchCacheKey(areaCode, platform, appName), false);
-            if (cached == null) {
+            StaleWhileRevalidateCache.LookupResult<List<GetAppListResDTO>> cached =
+                searchPlatformCache.get(searchCacheKey(areaCode, platform, appName));
+            if (!cached.isHit()) {
                 return null;
             }
-            resultList.addAll(cached);
+            if (cached.refreshEligible()) {
+                needsRefresh = true;
+            }
+            resultList.addAll(cached.value());
         }
-        return mergeAndSortSearchResults(resultList, appName);
+        return new CachedSearchSnapshot(mergeAndSortSearchResults(resultList, appName), needsRefresh);
     }
 
-    private List<GetAppInfoResDTO> tryGetAllCachedAppInfo(String appId) {
+    private CachedAppInfoSnapshot inspectCachedAppInfo(String appId) {
         List<GetAppInfoResDTO> resultList = new ArrayList<>();
+        boolean needsRefresh = false;
         for (AreaEnum area : AreaEnum.values()) {
-            Optional<GetAppInfoResDTO> cached = appRegionCache.get(regionCacheKey(appId, area), false);
-            if (cached == null) {
+            StaleWhileRevalidateCache.LookupResult<Optional<GetAppInfoResDTO>> cached =
+                appRegionCache.get(regionCacheKey(appId, area));
+            if (!cached.isHit()) {
                 return null;
             }
-            cached.ifPresent(resultList::add);
+            if (cached.refreshEligible()) {
+                needsRefresh = true;
+            }
+            cached.value().ifPresent(resultList::add);
         }
-        return sortAppInfoList(resultList);
+        return new CachedAppInfoSnapshot(sortAppInfoList(resultList), needsRefresh);
     }
 
     private List<GetAppListResDTO> parseSearchResults(String html, String platform, String areaCode, String appName) {
@@ -732,6 +1046,10 @@ public class AppService {
 
     private long elapsedMillis(long startNanos) {
         return (System.nanoTime() - startNanos) / 1_000_000L;
+    }
+
+    private String searchFlightKey(String areaCode, String appName) {
+        return areaCode.toLowerCase(Locale.ROOT) + ":" + appName.toLowerCase(Locale.ROOT);
     }
 
     private String searchCacheKey(String areaCode, String platform, String appName) {
