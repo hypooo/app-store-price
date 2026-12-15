@@ -36,6 +36,17 @@ public class ExchangeRateUtil {
 
     private static final int REQUEST_TIMEOUT_MS = 8_000;
 
+    private static final String PRIMARY_RATE_URL = "https://open.er-api.com/v6/latest/{}";
+
+    /**
+     * 备用汇率源，响应格式与 open.er-api.com 相同；只覆盖欧洲央行约 30 个币种，因此仅在没有可用缓存时使用，且缓存时间较短。
+     */
+    private static final String FALLBACK_RATE_URL = "https://allratestoday.com/api/compat/exchangerate-api/v6/latest/{}";
+
+    private static final Duration FALLBACK_FRESH_TTL = Duration.ofHours(1L);
+
+    private static final Duration FALLBACK_HARD_TTL = Duration.ofDays(1L);
+
     private static final Duration RATE_FRESH_TTL = Duration.ofDays(1L);
 
     private static final Duration RATE_HARD_TTL = Duration.ofDays(7L);
@@ -116,8 +127,22 @@ public class ExchangeRateUtil {
                 }
                 return lookup.value();
             }
-            Map<String, BigDecimal> fetched = fetchExchangeRateMap(currencyCode);
+            return loadWithoutCache(currencyCode);
+        }
+    }
+
+    /**
+     * 无可用缓存时加载汇率：主汇率源失败则改用备用源。
+     */
+    private Map<String, BigDecimal> loadWithoutCache(String currencyCode) {
+        try {
+            Map<String, BigDecimal> fetched = fetchExchangeRateMap(PRIMARY_RATE_URL, currencyCode);
             RATE_CACHE.put(currencyCode, fetched);
+            return fetched;
+        } catch (BizException e) {
+            Map<String, BigDecimal> fetched = fetchExchangeRateMap(FALLBACK_RATE_URL, currencyCode);
+            RATE_CACHE.put(currencyCode, fetched, FALLBACK_FRESH_TTL, FALLBACK_HARD_TTL);
+            log.info("exchange rate loaded from fallback source, currencyCode={}", currencyCode);
             return fetched;
         }
     }
@@ -129,7 +154,7 @@ public class ExchangeRateUtil {
                 return lookup.value();
             }
             try {
-                Map<String, BigDecimal> fetched = fetchExchangeRateMap(currencyCode);
+                Map<String, BigDecimal> fetched = fetchExchangeRateMap(PRIMARY_RATE_URL, currencyCode);
                 RATE_CACHE.put(currencyCode, fetched);
                 log.info("exchange rate refreshed synchronously, currencyCode={}", currencyCode);
                 return fetched;
@@ -153,7 +178,7 @@ public class ExchangeRateUtil {
                     if (current.isHit() && !current.refreshEligible()) {
                         return;
                     }
-                    Map<String, BigDecimal> fetched = fetchExchangeRateMap(currencyCode);
+                    Map<String, BigDecimal> fetched = fetchExchangeRateMap(PRIMARY_RATE_URL, currencyCode);
                     RATE_CACHE.put(currencyCode, fetched);
                     log.info("exchange rate refreshed asynchronously, currencyCode={}", currencyCode);
                 } catch (Throwable t) {
@@ -170,9 +195,9 @@ public class ExchangeRateUtil {
         }
     }
 
-    private Map<String, BigDecimal> fetchExchangeRateMap(String currencyCode) {
+    private Map<String, BigDecimal> fetchExchangeRateMap(String urlTemplate, String currencyCode) {
         try {
-            String body = HttpUtil.get(StrUtil.format("https://open.er-api.com/v6/latest/{}", currencyCode), REQUEST_TIMEOUT_MS);
+            String body = HttpUtil.get(StrUtil.format(urlTemplate, currencyCode), REQUEST_TIMEOUT_MS);
             JSONObject result = JSON.parseObject(body);
             JSONObject rates = result == null ? null : result.getJSONObject("rates");
             if (Objects.isNull(rates) || rates.isEmpty()) {
@@ -184,7 +209,7 @@ public class ExchangeRateUtil {
         } catch (BizException e) {
             throw e;
         } catch (RuntimeException e) {
-            log.warn("get exchange rate failed, currencyCode={}, reason={}", currencyCode, e.toString());
+            log.warn("get exchange rate failed, url={}, currencyCode={}, reason={}", urlTemplate, currencyCode, e.toString());
             throw new BizException("汇率数据获取失败，请稍后重试");
         }
     }
