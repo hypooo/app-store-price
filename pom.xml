@@ -6,7 +6,7 @@
 
     <groupId>com.hypo</groupId>
     <artifactId>app-store-price</artifactId>
-    <version>1.4.3</version>
+    <version>1.4.4</version>
     <packaging>jar</packaging>
 
     <name>app-store-price</name>
